@@ -841,12 +841,12 @@ export const useDemo = create<DemoState>()((set, get) => {
       const s = get()
       if (!q || s.dudaPensando) return
       const p = plan(); const e = equipo()
-      const r = responderDuda(q, p?.precioMensual ?? 69.9, p?.penalidadEquipo ?? 480, e?.nombre ?? 'equipo')
-      set({ dudaPensando: true })
-      later(() => {
+      // Respaldo (lógica Avance): palabras clave
+      const reglas = () => responderDuda(q, p?.precioMensual ?? 69.9, p?.penalidadEquipo ?? 480, e?.nombre ?? 'equipo')
+      const guardar = (r: { texto: string; resuelta: boolean }) => {
         set((st) => ({
           dudaPensando: false,
-    dudaTexto: '',
+          dudaTexto: '',
           contrato: {
             ...st.contrato,
             dudas: [...st.contrato.dudas, { pregunta: q, resuelta: r.resuelta }],
@@ -854,7 +854,16 @@ export const useDemo = create<DemoState>()((set, get) => {
           },
         }))
         marcar('contrato')
-      }, get().rapido ? 60 : 1000)
+      }
+      set({ dudaPensando: true })
+      if (usaIA() && motorIA?.duda) {
+        const g = gen
+        motorIA.duda(q.slice(0, 300))
+          .then((r) => { if (g === gen) guardar(r) })
+          .catch(() => { if (g === gen) { guardar(reglas()); toast('La IA no respondió: usé las respuestas predefinidas.') } })
+        return
+      }
+      later(() => guardar(reglas()), get().rapido ? 60 : 1000)
     },
     iniciarQuiz: () => {
       const s = get()
