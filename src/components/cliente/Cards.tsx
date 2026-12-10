@@ -1,6 +1,7 @@
 import { Check, CalendarClock, BadgeDollarSign, Smartphone, CalendarPlus, Lock, AlertTriangle, MapPin } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import { useDemo } from '../../store/demoStore'
+import { modoIA, tarjetaActiva, useDemo } from '../../store/demoStore'
+import { franjaLibre } from '../../logic/reserva'
 import {
   DIAS, DIA_CITA, EQUIPOS, FRANJAS, OCUPADAS_OTROS, OCUPADAS_SABADO, PLANES,
 } from '../../data/seed'
@@ -10,7 +11,7 @@ import type { Caso } from '../../types'
 
 // ───────── Planes ─────────
 export function PlanCards() {
-  const activo = useDemo((s) => s.chatPaso === 'c2')
+  const activo = useDemo((s) => tarjetaActiva(s, 'plan'))
   const planId = useDemo((s) => s.planId)
   const elegir = useDemo((s) => s.elegirOpcion)
   return (
@@ -44,7 +45,7 @@ export function PlanCards() {
 
 // ───────── Checklist ─────────
 export function Checklist() {
-  const activo = useDemo((s) => s.chatPaso === 'c3')
+  const activo = useDemo((s) => tarjetaActiva(s, 'docs'))
   const docs = useDemo((s) => s.docs)
   const toggle = useDemo((s) => s.toggleDoc)
   const elegir = useDemo((s) => s.elegirOpcion)
@@ -75,7 +76,7 @@ function Phone({ dim }: { dim?: boolean }) {
   )
 }
 export function DevicePicker() {
-  const activo = useDemo((s) => s.chatPaso === 'c4')
+  const activo = useDemo((s) => tarjetaActiva(s, 'equipo'))
   const equipoId = useDemo((s) => s.equipoId)
   const elegir = useDemo((s) => s.elegirOpcion)
   return (
@@ -103,7 +104,10 @@ export function DevicePicker() {
 
 // ───────── Calendario ─────────
 export function SlotPicker() {
-  const activo = useDemo((s) => s.chatPaso === 'c5')
+  const activo = useDemo((s) => tarjetaActiva(s, 'franjas'))
+  const ia = useDemo(modoIA)
+  const hayCita = useDemo((s) => !!s.cita)
+  const ahora = useDemo((s) => (s.diaChat === 'Hoy' ? s.reloj : undefined))
   const sel = useDemo((s) => s.slotSel)
   const setSel = useDemo((s) => s.setSlotSel)
   const reservar = useDemo((s) => s.reservarCita)
@@ -121,7 +125,8 @@ export function SlotPicker() {
       </div>
       <div className="grid grid-cols-3 gap-1.5 max-h-[170px] overflow-y-auto pr-1" data-slots>
         {FRANJAS.map((f) => {
-          const oc = ocupadas.includes(f.slice(0, 5))
+          // En modo IA también se bloquean las franjas de hoy que ya pasaron (misma regla que las tools)
+          const oc = ia ? !franjaLibre(dia, f, ahora) : ocupadas.includes(f.slice(0, 5))
           const on = sel?.franja === f
           return (
             <button key={f} data-franja={f} disabled={!activo || oc} onClick={() => setSel({ dia, franja: f })}
@@ -134,7 +139,7 @@ export function SlotPicker() {
       </div>
       {activo && (
         <button className="btn-primary w-full" disabled={!sel?.franja} onClick={() => sel?.franja && reservar(sel.dia, sel.franja)}>
-          Reservar
+          {ia && hayCita ? 'Cambiar a este horario' : 'Reservar'}
         </button>
       )}
     </div>
@@ -159,7 +164,7 @@ export function AppointmentTicket() {
       <dl className="px-4 pb-3 space-y-1 text-[13px]">
         <div className="flex justify-between gap-2"><dt className="text-txt2">Trámite</dt><dd className="font-semibold text-right">{cita.tramite === 'portabilidad_postpago' ? `Portabilidad desde ${cliente.operadorOrigen ?? '—'}` : 'Línea nueva postpago'}</dd></div>
         <div className="flex justify-between gap-2"><dt className="text-txt2">Plan</dt><dd className="font-semibold text-right">{plan?.nombre}</dd></div>
-        <div className="flex justify-between gap-2"><dt className="text-txt2">Equipo separado</dt><dd className="font-semibold text-right">{eq ? `${eq.nombre} ✅` : 'Solo chip'}</dd></div>
+        <div className="flex justify-between gap-2"><dt className="text-txt2">Equipo separado</dt><dd className="font-semibold text-right">{eq ? `${eq.nombre} ✅` : cita.equipoId === 'pendiente' ? 'Lo eliges en tienda' : 'Solo chip'}</dd></div>
       </dl>
       <div className="px-4 pb-3 flex flex-wrap gap-1">
         {cita.documentos.map((d) => (

@@ -3,12 +3,29 @@ import type {
   Cita, CitaFila, Caso, Cliente, EstadoContrato, Mensaje, MensajeNuevo, Operador, Tramite,
 } from '../types'
 import {
-  CASOS_INICIALES, CITAS_INICIALES, CLIENTE_INICIAL, DOCS_LINEA_NUEVA, DOCS_PORTABILIDAD, DIA_CITA,
+  CASOS_INICIALES, CITAS_INICIALES, CLIENTE_INICIAL, DOCS_LINEA_NUEVA, DOCS_PORTABILIDAD, DIA_CITA, DIAS,
   EQUIPOS, NUMERO_CASO_CARLA, PLANES, QUIZ, TURNOS_ANTES,
 } from '../data/seed'
 import { clasificar, detectarOperador, normalizar } from '../logic/intent'
 import { responderDuda } from '../logic/contractQA'
 import { fmtFecha, fmtHora } from '../logic/format'
+import {
+  citaModificable, derivarPaso, docsDe, equipoValido, faltantes, franjaLibre, franjasLibres,
+  normalizarDia, normalizarFranja, planValido, type Campo, type DatosReserva,
+} from '../logic/reserva'
+
+export type ModoChat = 'ia' | 'avance'
+export type FuenteIA = 'local' | 'clave' | null
+/** Resultado de una acción de dominio: lo leen las tools (como JSON) y los clics. */
+export type ResAccion = { ok: boolean; error?: string; alternativas?: unknown; [k: string]: unknown }
+
+/** Motor de IA (lo registra src/logic/aiChat.ts) — así el store no depende del cliente LLM. */
+export type MotorIA = {
+  turno: (o: { deClic?: boolean }) => Promise<void>
+  duda?: (pregunta: string) => Promise<{ texto: string; resuelta: boolean }>
+}
+let motorIA: MotorIA | null = null
+export const registrarMotorIA = (m: MotorIA) => { motorIA = m }
 
 export type ChatPaso =
   | 'c0' | 'c1_op' | 'c1_confirm' | 'c1_unknown' | 'c1_otro'
@@ -68,8 +85,31 @@ export interface DemoState {
   demoStep: number
   ejecutando: boolean
   rapido: boolean
+  // Chat con IA
+  modoChat: ModoChat
+  iaFuente: FuenteIA
+  iaError: string | null
+  configIAOpen: boolean
 
   enviarTextoCliente: (t: string) => void
+  setModoChat: (m: ModoChat) => void
+  // Acciones de dominio (las usan las tools de la IA y los clics en modo IA)
+  accTramite: (tr?: Tramite, op?: Operador) => ResAccion
+  accPlan: (id: string) => ResAccion
+  accEquipo: (id: string) => ResAccion
+  accDoc: (nombre: string, listo: boolean) => ResAccion
+  accHorario: (dia: string, franja: string) => ResAccion
+  accReservar: (dia?: string, franja?: string) => ResAccion
+  accCancelar: () => ResAccion
+  accReiniciar: () => ResAccion
+  // Puente para el motor de IA
+  ia: {
+    encolar: (msgs: MensajeNuevo[]) => void
+    retomar: (pre?: string) => void
+    respaldo: (texto: string, huboCambios: boolean) => void
+    generacion: () => number
+    ahora: () => number | undefined
+  }
   setComposerText: (t: string) => void
   elegirOpcion: (paso: string, valor: string) => void
   toggleDoc: (nombre: string) => void
@@ -161,7 +201,30 @@ function estadoInicial() {
     demoStep: 1,
     ejecutando: false,
     rapido: false,
+    modoChat: 'ia' as ModoChat,
+    iaFuente: null as FuenteIA,
+    iaError: null as string | null,
+    configIAOpen: false,
   }
+}
+
+export const datosReserva = (s: Pick<DemoState, 'tramite' | 'cliente' | 'planId' | 'equipoId' | 'slotSel' | 'cita'>): DatosReserva => ({
+  tramite: s.tramite, operador: s.cliente.operadorOrigen, planId: s.planId,
+  equipoId: s.equipoId, slotSel: s.slotSel, cita: s.cita,
+})
+
+/** ¿Este mensaje lo procesa la IA? Nunca durante el recorrido /demo. */
+export const modoIA = (s: Pick<DemoState, 'ejecutando' | 'modoChat' | 'iaFuente'>) =>
+  !s.ejecutando && s.modoChat === 'ia' && s.iaFuente !== null && motorIA !== null
+
+export type Tarjeta = 'plan' | 'docs' | 'equipo' | 'franjas'
+const PASO_TARJETA: Record<Tarjeta, ChatPaso> = { plan: 'c2', docs: 'c3', equipo: 'c4', franjas: 'c5' }
+/** Avance: solo la tarjeta del paso actual. IA: cualquier tarjeta mientras la acción tenga sentido. */
+export function tarjetaActiva(s: DemoState, t: Tarjeta): boolean {
+  if (!modoIA(s)) return s.chatPaso === PASO_TARJETA[t]
+  if (s.pendientes > 0) return false
+  if (t === 'docs') return s.docs.length > 0 && citaModificable(s.cita)
+  return citaModificable(s.cita)
 }
 
 export const useDemo = create<DemoState>()((set, get) => {
@@ -182,7 +245,8 @@ export const useDemo = create<DemoState>()((set, get) => {
       reloj: s.reloj + 1,
       mensajes: [...s.mensajes, { ...m, id: nid(), hora: fmtHora(s.reloj), dia: s.diaChat }],
     }))
-  const cli = (texto: string) => addMsg({ autor: 'cliente', tipo: 'texto', contenido: { texto } })
+  const cli = (texto: string, accion?: string) =>
+    addMsg({ autor: 'cliente', tipo: 'texto', contenido: { texto }, ...(accion ? { accion } : {}) })
 
   const pushTienda = (msgs: MensajeNuevo[], thenPaso?: ChatPaso, after?: () => void) => {
     const fast = get().rapido
@@ -271,24 +335,303 @@ export const useDemo = create<DemoState>()((set, get) => {
   const ES_NO = (n: string) => /^no\b/.test(n)
   const mencionaCaso = (n: string) => /0147|caso|estado/.test(n)
 
+  // ───────── estado por datos (modo IA) ─────────
+  const usaIA = () => modoIA(get())
+  const sync = () => set((s) => ({ chatPaso: derivarPaso(datosReserva(s), s.chatPaso) }))
+  const ahora = () => (get().diaChat === 'Hoy' ? get().reloj : undefined)
+  const textoTramite = (tr: Tramite) =>
+    tr === 'portabilidad_postpago' ? `Portabilidad desde ${get().cliente.operadorOrigen ?? 'otro operador'}` : 'Línea nueva'
+  const resumenPlan = (id: string) => {
+    const p = PLANES.find((x) => x.id === id)!
+    return { id: p.id, nombre: p.nombre, precioMensual: p.precioMensual, permanenciaMeses: p.permanenciaMeses, penalidadEquipo: p.penalidadEquipo }
+  }
+  const conStock = () => EQUIPOS.filter((e) => e.stock).map((e) => ({ id: e.id, nombre: e.nombre, detalle: e.detalle, precio: e.precio }))
+  const noModificable = (): ResAccion => ({
+    ok: false, error: 'La cita ya está en curso en la tienda; ese dato ya no se cambia por chat. Lo ve el asesor.',
+  })
+  /** Si ya hay cita, la mantiene al día con los datos actuales (sin duplicarla). */
+  const actualizarCita = (motivo: string) => {
+    const s = get()
+    if (!s.cita) return false
+    const tr = s.tramite ?? s.cita.tramite
+    set((st) => ({
+      cita: st.cita && {
+        ...st.cita, tramite: tr, planId: st.planId ?? st.cita.planId,
+        equipoId: st.equipoId === 'chip' ? null : st.equipoId ?? st.cita.equipoId, documentos: st.docs,
+      },
+      citas: st.citas.map((c) => (c.id === 'cita-carla' ? { ...c, tramite: textoTramite(tr) } : c)),
+    }))
+    marcar('cita-carla')
+    toast(`Cita actualizada (${motivo}): ${s.cliente.nombre}`)
+    return true
+  }
+  const quitarCita = () => set((st) => ({ cita: null, citas: st.citas.filter((c) => c.id !== 'cita-carla') }))
+
+  /** Respaldo sin IA: muestra la tarjeta de lo primero que falta (sin perder lo avanzado). */
+  const retomar = (pre?: string) => {
+    sync()
+    const s = get()
+    const f = faltantes(datosReserva(s))
+    const msgs: MensajeNuevo[] = pre ? [texto(pre)] : []
+    let paso: ChatPaso = s.chatPaso
+    if (f[0] === 'tramite') { msgs.push(msgUnknown(pre ? '¿Cuál de estas opciones se parece más a lo que necesitas?' : undefined)); paso = 'c1_unknown' }
+    else if (f[0] === 'operador') {
+      msgs.push({ autor: 'tienda', tipo: 'botones', contenido: { paso: 'c1_op', texto: '¿De qué operador vienes?', botones: ['Claro', 'Movistar', 'Bitel'] } })
+      paso = 'c1_op'
+    } else if (f[0] === 'plan') msgs.push(msgPlanes())
+    else if (f[0] === 'equipo') msgs.push(msgEquipos())
+    else if (!s.cita) msgs.push(msgFranjas())
+    else msgs.push(texto('Tu cita ya está reservada ✅. Si quieres cambiar algo, escríbeme.'))
+    pushTienda(msgs, paso)
+  }
+
+  /** Lógica Avance (guion fijo con palabras clave). Intacta: la usan /demo, el modo Avance y el respaldo. */
+  const avanceTexto = (t: string, n: string) => {
+    const s = get()
+    switch (s.chatPaso) {
+      case 'c0': case 'c1_unknown': case 'c1_otro': {
+        if (s.chatPaso === 'c1_otro' && n.includes('volver')) {
+          pushTienda([bienvenida()], 'c0'); return
+        }
+        if (n.includes('otro tramite')) {
+          pushTienda([{ autor: 'tienda', tipo: 'botones', contenido: {
+            paso: 'c1_otro',
+            texto: 'Por ahora este asistente te ayuda con portabilidad y líneas postpago nuevas. Para otros trámites puedes acercarte directamente a la tienda.',
+            botones: ['Volver al inicio'],
+          } }], 'c1_otro')
+          return
+        }
+        const r = clasificar(t)
+        if (r.tramite === 'portabilidad_postpago') {
+          set((st) => ({ cliente: { ...st.cliente, textoLibreInicial: st.cliente.textoLibreInicial ?? t } }))
+          if (r.operador) irAConfirmar(r.tramite, r.operador)
+          else {
+            set({ tramite: r.tramite })
+            pushTienda([{ autor: 'tienda', tipo: 'botones', contenido: {
+              paso: 'c1_op', texto: '¿De qué operador vienes?', botones: ['Claro', 'Movistar', 'Bitel'],
+            } }], 'c1_op')
+          }
+        } else if (r.tramite === 'linea_nueva_postpago') {
+          set((st) => ({ cliente: { ...st.cliente, textoLibreInicial: st.cliente.textoLibreInicial ?? t } }))
+          irAConfirmar(r.tramite)
+        } else {
+          pushTienda([msgUnknown()], 'c1_unknown')
+        }
+        return
+      }
+      case 'c1_op': {
+        const op = detectarOperador(t)
+        if (op) irAConfirmar('portabilidad_postpago', op)
+        else pushTienda([{ autor: 'tienda', tipo: 'botones', contenido: {
+          paso: 'c1_op', texto: 'Disculpa, no capté el operador. ¿De cuál vienes?', botones: ['Claro', 'Movistar', 'Bitel'],
+        } }], 'c1_op')
+        return
+      }
+      case 'c1_confirm': {
+        if (ES_SI(n)) {
+          const tr = get().tramite ?? 'portabilidad_postpago'
+          set({
+            docs: (tr === 'linea_nueva_postpago' ? DOCS_LINEA_NUEVA : DOCS_PORTABILIDAD).map((d) => ({ nombre: d, listo: false })),
+          })
+          avanzarAPlanes()
+        } else if (ES_NO(n)) {
+          set({ tramite: null })
+          pushTienda([msgUnknown('Sin problema. ¿Cuál de estas opciones se parece más a lo que necesitas?')], 'c1_unknown')
+        } else {
+          pushTienda([texto('Solo para estar seguros: ¿es lo que quieres hacer? Responde Sí o No.')], 'c1_confirm')
+        }
+        return
+      }
+      case 'c4_alt': {
+        if (ES_SI(n) || n.includes('separ')) confirmarStock('eqA')
+        else pushTienda([msgEquipos('Estas son las opciones. Los equipos con stock se pueden separar para tu cita.')], 'c4')
+        return
+      }
+      case 'c2': case 'c3': case 'c4': case 'c5':
+        pushTienda([texto('Para seguir, elige una de las opciones de arriba 😉')])
+        return
+      case 'c5_done':
+        pushTienda([texto('Anotado. Si necesitas cambiar la hora, un asesor te lo confirma por aquí.')])
+        return
+      default:
+        pushTienda([texto('Gracias por escribirnos. Tu asesor en tienda ya tiene tu caso.')])
+    }
+  }
+
   return {
     ...estadoInicial(),
     marcar, toast,
     setUI: (p) => set(p as any),
     setComposerText: (t) => set({ composerText: t }),
     setSlotSel: (s) => set({ slotSel: s }),
+    setModoChat: (m) => {
+      set({ modoChat: m, iaError: null })
+      if (m === 'avance') sync()
+    },
+
+    // ═════════ ACCIONES DE DOMINIO (modo IA) ═════════
+    accTramite: (tr, op) => {
+      const s = get()
+      if (!citaModificable(s.cita)) return noModificable()
+      const nuevo: Tramite | null = tr ?? (op ? 'portabilidad_postpago' : s.tramite)
+      if (!nuevo) return { ok: false, error: 'Indica el trámite: portabilidad_postpago o linea_nueva_postpago.' }
+      const docs = docsDe(nuevo).map((nombre) => ({ nombre, listo: s.docs.find((d) => d.nombre === nombre)?.listo ?? false }))
+      const primerTexto = [...s.mensajes].reverse().find((m) => m.autor === 'cliente' && !m.accion)?.contenido.texto
+      set((st) => ({
+        tramite: nuevo, docs,
+        cliente: {
+          ...st.cliente,
+          operadorOrigen: op ?? st.cliente.operadorOrigen,
+          textoLibreInicial: st.cliente.textoLibreInicial ?? primerTexto,
+        },
+      }))
+      const cambioCita = (s.tramite !== nuevo || (op && op !== s.cliente.operadorOrigen)) ? actualizarCita('trámite') : false
+      sync()
+      return { ok: true, tramite: nuevo, operador: get().cliente.operadorOrigen ?? null, documentos: docsDe(nuevo), citaActualizada: cambioCita }
+    },
+    accPlan: (id) => {
+      const s = get()
+      const p = planValido(id)
+      if (!p) return { ok: false, error: `No existe el plan "${id}".`, alternativas: PLANES.map((x) => resumenPlan(x.id)) }
+      if (!citaModificable(s.cita)) return noModificable()
+      set({ planId: p.id })
+      const citaActualizada = s.planId !== p.id ? actualizarCita('plan') : false
+      sync()
+      return { ok: true, plan: resumenPlan(p.id), citaActualizada }
+    },
+    accEquipo: (id) => {
+      const s = get()
+      if (!citaModificable(s.cita)) return noModificable()
+      if (id !== 'chip' && id !== 'pendiente') {
+        const e = equipoValido(id)
+        if (!e) return { ok: false, error: `No existe el equipo "${id}".`, alternativas: conStock() }
+        if (!e.stock) {
+          set({ equipoSinStock: e.nombre })
+          return { ok: false, sinStock: true, error: `${e.nombre} no tiene stock en Plaza Norte.`, alternativas: conStock() }
+        }
+      }
+      set({ equipoId: id })
+      const citaActualizada = s.equipoId !== id ? actualizarCita('equipo') : false
+      sync()
+      const e = equipoValido(id)
+      return { ok: true, equipo: e ? { id: e.id, nombre: e.nombre, precio: e.precio, separado: true } : id, citaActualizada }
+    },
+    accDoc: (nombre, listo) => {
+      const s = get()
+      if (!s.docs.length) return { ok: false, error: 'Aún no hay lista de documentos: primero identifica el trámite.' }
+      const n = normalizar(nombre)
+      const d = s.docs.find((x) => normalizar(x.nombre) === n) ?? s.docs.find((x) => normalizar(x.nombre).includes(n) || n.includes(normalizar(x.nombre)))
+      if (!d) return { ok: false, error: 'Ese documento no está en la lista.', alternativas: s.docs.map((x) => x.nombre) }
+      set((st) => ({ docs: st.docs.map((x) => (x.nombre === d.nombre ? { ...x, listo } : x)) }))
+      if (s.cita) set((st) => ({ cita: st.cita && { ...st.cita, documentos: st.docs } }))
+      return { ok: true, documentos: get().docs }
+    },
+    accHorario: (diaRaw, franjaRaw) => {
+      const dia = normalizarDia(diaRaw)
+      if (!dia) return { ok: false, error: `No reconozco el día "${diaRaw}".`, alternativas: DIAS }
+      const franja = normalizarFranja(franjaRaw)
+      if (!franja) return { ok: false, error: `"${franjaRaw}" no es una franja válida (de 10:00 a 22:00, cada 15 min).`, alternativas: franjasLibres(dia, ahora()).slice(0, 8) }
+      if (!franjaLibre(dia, franja, ahora())) {
+        const min = (f: string) => Number(f.slice(0, 2)) * 60 + Number(f.slice(3, 5))
+        const pedida = min(franja)
+        const cercanas = franjasLibres(dia, ahora())
+          .sort((a, b) => Math.abs(min(a) - pedida) - Math.abs(min(b) - pedida)).slice(0, 4).sort()
+        return { ok: false, error: `La franja ${franja} del ${dia} no está disponible.`, alternativas: cercanas }
+      }
+      set({ slotSel: { dia, franja } })
+      sync()
+      const c = get().cita
+      return { ok: true, dia, franja, citaActual: c ? `${c.dia} · ${c.franja}` : null, nota: c ? 'Hay una cita: para moverla, confirma con el cliente y usa reservar_cita.' : 'Horario guardado; aún no está reservado.' }
+    },
+    accReservar: (diaRaw, franjaRaw) => {
+      const s = get()
+      if (!citaModificable(s.cita)) return noModificable()
+      let sel = s.slotSel
+      if (diaRaw || franjaRaw) {
+        const r = get().accHorario(diaRaw ?? sel?.dia ?? '', franjaRaw ?? sel?.franja ?? '')
+        if (!r.ok) return r
+        sel = get().slotSel
+      }
+      const faltan: Campo[] = faltantes({ ...datosReserva(get()), cita: null }).filter((f) => f !== 'horario')
+      if (!sel?.franja) faltan.push('horario')
+      if (faltan.length) return { ok: false, error: 'Aún faltan datos para reservar.', faltan }
+      const { dia, franja } = sel!
+      const hora = franja.split('–')[0]
+      if (s.cita) {
+        if (s.cita.dia === `${dia} nov` && s.cita.franja === franja) return { ok: true, sinCambios: true, cita: `${s.cita.dia} · ${franja}` }
+        if (!franjaLibre(dia, franja, ahora())) return { ok: false, error: 'Esa franja ya no está libre.', alternativas: franjasLibres(dia, ahora()).slice(0, 4) }
+        set((st) => ({
+          cita: st.cita && { ...st.cita, dia: `${dia} nov`, franja },
+          citas: st.citas.map((c) => (c.id === 'cita-carla' ? { ...c, hora } : c)).sort((a, b) => a.hora.localeCompare(b.hora)),
+        }))
+        marcar('cita-carla')
+        toast(`Cita reprogramada: ${s.cliente.nombre} · ${dia} ${hora}`)
+        sync()
+        return { ok: true, reprogramada: true, cita: `${dia} nov · ${franja}` }
+      }
+      if (!franjaLibre(dia, franja, ahora())) return { ok: false, error: 'Esa franja ya no está libre.', alternativas: franjasLibres(dia, ahora()).slice(0, 4) }
+      const tr: Tramite = s.tramite!
+      const cita: Cita = {
+        id: 'cita-carla', clienteId: s.cliente.id, tramite: tr,
+        dia: `${dia} nov`, franja, planId: s.planId!,
+        equipoId: s.equipoId === 'chip' ? null : s.equipoId,
+        documentos: s.docs, estado: 'reservada', turnosAntes: TURNOS_ANTES,
+      }
+      const fila: CitaFila = { id: 'cita-carla', hora, cliente: s.cliente.nombre, estado: 'reservada', nueva: true, tramite: textoTramite(tr) }
+      set((st) => ({ cita, citas: [...st.citas.filter((c) => c.id !== 'cita-carla'), fila].sort((a, b) => a.hora.localeCompare(b.hora)) }))
+      marcar('cita-carla')
+      toast(`Nueva cita: ${s.cliente.nombre} · ${hora}`)
+      sync()
+      return { ok: true, reservada: true, cita: `${dia} nov · ${franja}` }
+    },
+    accCancelar: () => {
+      const s = get()
+      if (!s.cita) return { ok: false, error: 'No hay ninguna cita reservada.' }
+      if (!citaModificable(s.cita)) return noModificable()
+      quitarCita()
+      set({ slotSel: null })
+      toast(`Cita cancelada: ${s.cliente.nombre}`)
+      sync()
+      return { ok: true, cancelada: true, nota: 'Los demás datos (trámite, plan, equipo) se conservan.' }
+    },
+    accReiniciar: () => {
+      const s = get()
+      if (!citaModificable(s.cita)) return noModificable()
+      if (s.cita) { quitarCita(); toast(`Cita cancelada: ${s.cliente.nombre}`) }
+      set((st) => ({
+        tramite: null, planId: null, equipoId: null, equipoSinStock: null, docs: [], slotSel: null,
+        cliente: { ...st.cliente, operadorOrigen: undefined },
+      }))
+      sync()
+      return { ok: true, reiniciado: true }
+    },
+
+    ia: {
+      encolar: (msgs) => pushTienda(msgs),
+      retomar: (pre) => retomar(pre),
+      /** La IA falló para este mensaje: responde con la lógica Avance sin perder lo avanzado. */
+      respaldo: (t, huboCambios) => {
+        sync()
+        const p = get().chatPaso
+        if (huboCambios || !t || ['c2', 'c3', 'c4', 'c5'].includes(p)) retomar('Tuve un problema para responderte con la IA 🙏. Sigamos por aquí:')
+        else avanceTexto(t, normalizar(t))
+      },
+      generacion: () => gen,
+      ahora,
+    },
 
     // ═════════ CHAT ═════════
     enviarTextoCliente: (raw) => {
-      const t = raw.trim()
+      const t = raw.trim().slice(0, 1000)
       if (!t) return
-      const s = get()
+      const ia = usaIA()
+      if (ia && get().pendientes > 0) return
       cli(t)
       set({ composerText: '' })
       const n = normalizar(t)
       const caso = casoCarla()
 
-      // Mi Caso (S5)
+      // Mi Caso (S5): misma lógica en ambos modos
       if (caso) {
         if (caso.estado === 'resuelto' && (ES_SI(n) || /^aun no|^no\b/.test(n))) {
           get().confirmarCaso(ES_SI(n)); return
@@ -296,78 +639,35 @@ export const useDemo = create<DemoState>()((set, get) => {
         if (mencionaCaso(n)) { get().consultarCaso(); return }
       }
 
-      switch (s.chatPaso) {
-        case 'c0': case 'c1_unknown': case 'c1_otro': {
-          if (s.chatPaso === 'c1_otro' && n.includes('volver')) {
-            pushTienda([bienvenida()], 'c0'); return
-          }
-          if (n.includes('otro tramite')) {
-            pushTienda([{ autor: 'tienda', tipo: 'botones', contenido: {
-              paso: 'c1_otro',
-              texto: 'Por ahora este asistente te ayuda con portabilidad y líneas postpago nuevas. Para otros trámites puedes acercarte directamente a la tienda.',
-              botones: ['Volver al inicio'],
-            } }], 'c1_otro')
-            return
-          }
-          const r = clasificar(t)
-          if (r.tramite === 'portabilidad_postpago') {
-            set((st) => ({ cliente: { ...st.cliente, textoLibreInicial: st.cliente.textoLibreInicial ?? t } }))
-            if (r.operador) irAConfirmar(r.tramite, r.operador)
-            else {
-              set({ tramite: r.tramite })
-              pushTienda([{ autor: 'tienda', tipo: 'botones', contenido: {
-                paso: 'c1_op', texto: '¿De qué operador vienes?', botones: ['Claro', 'Movistar', 'Bitel'],
-              } }], 'c1_op')
-            }
-          } else if (r.tramite === 'linea_nueva_postpago') {
-            set((st) => ({ cliente: { ...st.cliente, textoLibreInicial: st.cliente.textoLibreInicial ?? t } }))
-            irAConfirmar(r.tramite)
-          } else {
-            pushTienda([msgUnknown()], 'c1_unknown')
-          }
-          return
-        }
-        case 'c1_op': {
-          const op = detectarOperador(t)
-          if (op) irAConfirmar('portabilidad_postpago', op)
-          else pushTienda([{ autor: 'tienda', tipo: 'botones', contenido: {
-            paso: 'c1_op', texto: 'Disculpa, no capté el operador. ¿De cuál vienes?', botones: ['Claro', 'Movistar', 'Bitel'],
-          } }], 'c1_op')
-          return
-        }
-        case 'c1_confirm': {
-          if (ES_SI(n)) {
-            const tr = get().tramite ?? 'portabilidad_postpago'
-            set({
-              docs: (tr === 'linea_nueva_postpago' ? DOCS_LINEA_NUEVA : DOCS_PORTABILIDAD).map((d) => ({ nombre: d, listo: false })),
-            })
-            avanzarAPlanes()
-          } else if (ES_NO(n)) {
-            set({ tramite: null })
-            pushTienda([msgUnknown('Sin problema. ¿Cuál de estas opciones se parece más a lo que necesitas?')], 'c1_unknown')
-          } else {
-            pushTienda([texto('Solo para estar seguros: ¿es lo que quieres hacer? Responde Sí o No.')], 'c1_confirm')
-          }
-          return
-        }
-        case 'c4_alt': {
-          if (ES_SI(n) || n.includes('separ')) confirmarStock('eqA')
-          else pushTienda([msgEquipos('Estas son las opciones. Los equipos con stock se pueden separar para tu cita.')], 'c4')
-          return
-        }
-        case 'c2': case 'c3': case 'c4': case 'c5':
-          pushTienda([texto('Para seguir, elige una de las opciones de arriba 😉')])
-          return
-        case 'c5_done':
-          pushTienda([texto('Anotado. Si necesitas cambiar la hora, un asesor te lo confirma por aquí.')])
-          return
-        default:
-          pushTienda([texto('Gracias por escribirnos. Tu asesor en tienda ya tiene tu caso.')])
-      }
+      if (ia) { void motorIA!.turno({}); return }
+      avanceTexto(t, n)
     },
 
     elegirOpcion: (paso, valor) => {
       const s = get()
+      if (usaIA()) {
+        // Modo IA: el clic ejecuta la acción, queda en el historial y la IA continúa la conversación
+        if (s.pendientes > 0) return
+        if (paso === 'plan') {
+          const r = get().accPlan(valor)
+          const p = PLANES.find((x) => x.id === valor)
+          cli(`Elijo el ${p?.nombre ?? valor}`, `clic en tarjeta de planes → elegir_plan(${valor}): ${r.ok ? 'ok' : r.error}`)
+        } else if (paso === 'docs_ok') {
+          const listos = s.docs.filter((d) => d.listo).map((d) => d.nombre)
+          const pend = s.docs.filter((d) => !d.listo).map((d) => d.nombre)
+          cli('Listo', `clic en "Listo" de documentos → listos: [${listos.join(', ')}], pendientes: [${pend.join(', ')}]`)
+        } else if (paso === 'equipo') {
+          const r = get().accEquipo(valor)
+          const e = EQUIPOS.find((x) => x.id === valor)
+          cli(valor === 'chip' ? 'Solo el chip' : `Quiero el ${e?.nombre ?? valor}`,
+            `clic en tarjeta de equipos → elegir_equipo(${valor}): ${r.ok ? 'ok, separado' : r.error}`)
+          if (r.sinStock && e) {
+            pushTienda([{ autor: 'tienda', tipo: 'aviso', contenido: { tono: 'ambar', titulo: 'Sin stock en Plaza Norte por ahora', texto: `${e.nombre} · ${e.detalle}` } }])
+          }
+        } else return
+        void motorIA!.turno({ deClic: true })
+        return
+      }
       if (paso === 'plan') {
         const p = PLANES.find((x) => x.id === valor)!
         cli(`Elijo el ${p.nombre}`)
@@ -410,6 +710,16 @@ export const useDemo = create<DemoState>()((set, get) => {
 
     reservarCita: (dia, franja) => {
       const s = get()
+      if (usaIA()) {
+        if (s.pendientes > 0) return
+        const habia = !!s.cita
+        const r = get().accReservar(dia, franja)
+        cli(habia ? `Cambio mi cita al ${dia}, ${franja}` : `Reservo el ${dia}, ${franja}`,
+          `clic en "${habia ? 'Cambiar a este horario' : 'Reservar'}" → reservar_cita(${dia}, ${franja}): ${r.ok ? (r.sinCambios ? 'ya estaba reservada ahí' : 'ok') : `${r.error}${r.faltan ? ` faltan: ${(r.faltan as string[]).join(', ')}` : ''}`}`)
+        if (r.ok && !r.sinCambios) pushTienda([{ autor: 'tienda', tipo: 'ticket', contenido: {} }])
+        void motorIA!.turno({ deClic: true })
+        return
+      }
       if (s.chatPaso !== 'c5' || s.cita) return
       const p = plan()!
       cli(`Reservo el ${dia}, ${franja}`)
@@ -644,7 +954,9 @@ export const useDemo = create<DemoState>()((set, get) => {
     },
 
     reiniciarDemo: () => {
-      set({ ...estadoInicial() })
+      // Conserva la elección de modo y la fuente de IA detectada
+      const { modoChat, iaFuente } = get()
+      set({ ...estadoInicial(), modoChat, iaFuente })
     },
   }
 })

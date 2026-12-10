@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ArrowLeft, CheckCheck, FileText, MoreVertical, Send, Bell } from 'lucide-react'
-import { useDemo } from '../../store/demoStore'
+import { modoIA, useDemo } from '../../store/demoStore'
 import { AiBadge, Rich } from '../common/Chips'
 import {
   AppointmentTicket, CaseCard, CaseTimeline, Checklist, DevicePicker, PlanCards, SlotPicker,
@@ -64,6 +64,9 @@ function Botones({ labels, activo }: { labels: string[]; activo: boolean }) {
 
 function Mensajito({ m }: { m: Mensaje }) {
   const paso = useDemo((s) => s.chatPaso)
+  // Modo IA: los botones siguen activos aunque no sean del "paso actual" (la IA interpreta la respuesta)
+  const ia = useDemo(modoIA)
+  const libre = useDemo((s) => s.pendientes === 0)
   const casos = useDemo((s) => s.casos)
   const abrir = useDemo((s) => s.abrirContrato)
   const c = m.contenido
@@ -71,7 +74,7 @@ function Mensajito({ m }: { m: Mensaje }) {
     case 'texto':
       return <Bubble m={m}><Rich text={c.texto} /></Bubble>
     case 'botones':
-      return <Bubble m={m}><Rich text={c.texto} /><Botones labels={c.botones} activo={paso === c.paso} /></Bubble>
+      return <Bubble m={m}><Rich text={c.texto} /><Botones labels={c.botones} activo={ia ? libre : paso === c.paso} /></Bubble>
     case 'planes':
       return <><Bubble m={m}><Rich text={c.texto} /></Bubble><div className="pl-1"><PlanCards /></div></>
     case 'checklist':
@@ -196,7 +199,7 @@ export function Composer() {
     <form className="flex items-center gap-2 px-2 py-2 bg-[#F0F0F0] shrink-0"
       onSubmit={(e) => { e.preventDefault(); enviar(v) }}>
       <input
-        value={v} onChange={(e) => set(e.target.value)} placeholder="Escribe un mensaje" aria-label="Escribe un mensaje"
+        value={v} onChange={(e) => set(e.target.value)} placeholder="Escribe un mensaje" aria-label="Escribe un mensaje" maxLength={1000}
         className="flex-1 h-11 rounded-full px-4 text-[14px] border border-transparent bg-white focus:border-naranja outline-none"
       />
       <button type="submit" aria-label="Enviar" disabled={!v.trim() || pend > 0}

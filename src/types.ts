@@ -47,5 +47,7 @@ export type Mensaje = {
     | 'ticket' | 'aviso' | 'contrato' | 'quiz' | 'caso' | 'estado_caso' | 'confirmar_caso' | 'turno'
   contenido: any
   hora: string; dia: string; esIA?: boolean
+  /** Acción hecha con clic (o su resultado), para que el modelo la vea en el historial */
+  accion?: string
 }
 export type MensajeNuevo = Omit<Mensaje, 'id' | 'hora' | 'dia'>

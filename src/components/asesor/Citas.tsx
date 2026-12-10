@@ -156,7 +156,7 @@ export function CaseFile() {
             <p className="font-bold text-marino flex items-center gap-1.5"><PackageCheck size={15} /> Plan y equipo</p>
             <p><strong>{plan?.nombre}</strong> · S/ {plan?.precioMensual.toFixed(2)}/mes</p>
             <p className="text-txt2">Permanencia {plan?.permanenciaMeses} meses · Penalidad {soles(plan?.penalidadEquipo ?? 0)}</p>
-            <p>{eq ? `${eq.nombre}, separado ✅` : 'Solo chip'}</p>
+            <p>{eq ? `${eq.nombre}, separado ✅` : cita.equipoId === 'pendiente' ? 'Equipo: lo elige en tienda' : 'Solo chip'}</p>
           </div>
         </div>
         <div className="rounded-xl bg-teal-50/70 border border-turquesa/30 p-3 text-[13px]">
