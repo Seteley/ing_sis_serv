@@ -20,11 +20,11 @@ export function ServiceChip({ s, className = '' }: { s: ServicioId; className?: 
   )
 }
 
-export function AiBadge({ className = '' }: { className?: string }) {
+export function AiBadge({ className = '', title }: { className?: string; title?: string }) {
   return (
     <span
       className={`inline-flex items-center gap-0.5 rounded-full bg-turquesa/15 text-[#0E8F82] border border-turquesa/40 px-1.5 py-[1px] text-[10px] font-bold tracking-wide ${className}`}
-      title="Respuesta simulada con reglas (sin IA real)"
+      title={title ?? 'Respuesta simulada con reglas (sin IA real)'}
     >
       ✦ IA
     </span>

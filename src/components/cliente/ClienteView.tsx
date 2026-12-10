@@ -4,6 +4,7 @@ import { fmtHora } from '../../logic/format'
 import { ServiceChip } from '../common/Chips'
 import { ChatHeader, ChatThread, Composer, PushNotification, QuickReplies } from './Chat'
 import { ContractSheet, DocumentsSheet } from './Sheets'
+import { ConfigIAModal } from './ConfigIA'
 
 export function ClienteView({ chip = true }: { chip?: boolean }) {
   const reloj = useDemo((s) => s.reloj)
@@ -23,6 +24,7 @@ export function ClienteView({ chip = true }: { chip?: boolean }) {
       <PushNotification />
       <ContractSheet />
       <DocumentsSheet />
+      <ConfigIAModal />
     </div>
   )
 }

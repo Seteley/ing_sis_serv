@@ -57,6 +57,11 @@ export default function Demo() {
   // vista activa (depende de estado en el paso 10)
   const vista = (void tieneCaso, paso.vista())
   const [tab, setTab] = useState<'cliente' | 'asesor'>('cliente')
+  // El recorrido guiado siempre usa el flujo predefinido (Avance)
+  useEffect(() => {
+    useDemo.setState({ enDemo: true })
+    return () => useDemo.setState({ enDemo: false })
+  }, [])
   useEffect(() => { if (vista) setTab(vista) }, [vista, step])
 
   const ir = (n: number) => { void irAPaso(n) }

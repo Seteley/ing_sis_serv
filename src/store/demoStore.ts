@@ -90,6 +90,8 @@ export interface DemoState {
   iaFuente: FuenteIA
   iaError: string | null
   configIAOpen: boolean
+  /** La ruta /demo está abierta: siempre lógica Avance para que el guion no cambie */
+  enDemo: boolean
 
   enviarTextoCliente: (t: string) => void
   setModoChat: (m: ModoChat) => void
@@ -205,6 +207,7 @@ function estadoInicial() {
     iaFuente: null as FuenteIA,
     iaError: null as string | null,
     configIAOpen: false,
+    enDemo: false,
   }
 }
 
@@ -214,8 +217,8 @@ export const datosReserva = (s: Pick<DemoState, 'tramite' | 'cliente' | 'planId'
 })
 
 /** ¿Este mensaje lo procesa la IA? Nunca durante el recorrido /demo. */
-export const modoIA = (s: Pick<DemoState, 'ejecutando' | 'modoChat' | 'iaFuente'>) =>
-  !s.ejecutando && s.modoChat === 'ia' && s.iaFuente !== null && motorIA !== null
+export const modoIA = (s: Pick<DemoState, 'ejecutando' | 'enDemo' | 'modoChat' | 'iaFuente'>) =>
+  !s.ejecutando && !s.enDemo && s.modoChat === 'ia' && s.iaFuente !== null && motorIA !== null
 
 export type Tarjeta = 'plan' | 'docs' | 'equipo' | 'franjas'
 const PASO_TARJETA: Record<Tarjeta, ChatPaso> = { plan: 'c2', docs: 'c3', equipo: 'c4', franjas: 'c5' }
@@ -955,8 +958,8 @@ export const useDemo = create<DemoState>()((set, get) => {
 
     reiniciarDemo: () => {
       // Conserva la elección de modo y la fuente de IA detectada
-      const { modoChat, iaFuente } = get()
-      set({ ...estadoInicial(), modoChat, iaFuente })
+      const { modoChat, iaFuente, enDemo } = get()
+      set({ ...estadoInicial(), modoChat, iaFuente, enDemo })
     },
   }
 })

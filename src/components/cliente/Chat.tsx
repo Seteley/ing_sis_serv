@@ -7,6 +7,7 @@ import {
   AppointmentTicket, CaseCard, CaseTimeline, Checklist, DevicePicker, PlanCards, SlotPicker,
 } from './Cards'
 import type { Mensaje } from '../../types'
+import { ModoChatPill } from './ConfigIA'
 
 export function ChatHeader() {
   const escribiendo = useDemo((s) => s.pendientes > 0)
@@ -24,7 +25,10 @@ export function ChatHeader() {
           <MoreVertical size={20} />
         </button>
       </div>
-      <p className="text-[10px] text-center bg-black/20 py-0.5 text-white/80">Simulación de chat de WhatsApp</p>
+      <div className="text-[10px] bg-black/20 py-0.5 px-2 text-white/80 flex items-center justify-between gap-2">
+        <span className="truncate">Simulación de chat de WhatsApp</span>
+        <ModoChatPill />
+      </div>
     </div>
   )
 }
@@ -39,7 +43,7 @@ function Bubble({ m, children, wide = false }: { m: Mensaje; children: React.Rea
       <div className={`${wide ? 'w-[88%]' : 'max-w-[85%]'} rounded-2xl px-3 py-2 shadow-sm text-[14px] leading-snug ${mio ? 'bg-[#DCF8C6] rounded-tr-sm' : 'bg-white rounded-tl-sm'}`}>
         {children}
         <div className={`flex items-center justify-end gap-1 mt-0.5 text-[10px] text-gray-500`}>
-          {m.esIA && <AiBadge />}
+          {m.esIA && <AiBadge title={m.contenido?.llm ? 'Respuesta generada por IA (DeepSeek)' : undefined} />}
           {m.hora}
           {mio && <CheckCheck size={14} className="text-sky-500" />}
         </div>
