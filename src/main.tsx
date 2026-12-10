@@ -3,9 +3,9 @@ import ReactDOM from 'react-dom/client'
 import { HashRouter } from 'react-router-dom'
 import App from './App'
 import './index.css'
-import { refrescarFuenteIA } from './components/cliente/ConfigIA'
+import { iniciarIA } from './logic/aiChat'
 
-void refrescarFuenteIA()
+iniciarIA()
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

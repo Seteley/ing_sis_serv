@@ -76,9 +76,9 @@ function Mensajito({ m }: { m: Mensaje }) {
   const c = m.contenido
   switch (m.tipo) {
     case 'texto':
-      return <Bubble m={m}><Rich text={c.texto} /></Bubble>
+      return <Bubble m={m}><span className="whitespace-pre-line"><Rich text={c.texto} /></span></Bubble>
     case 'botones':
-      return <Bubble m={m}><Rich text={c.texto} /><Botones labels={c.botones} activo={ia ? libre : paso === c.paso} /></Bubble>
+      return <Bubble m={m}><span className="whitespace-pre-line"><Rich text={c.texto} /></span><Botones labels={c.botones} activo={ia ? libre : paso === c.paso} /></Bubble>
     case 'planes':
       return <><Bubble m={m}><Rich text={c.texto} /></Bubble><div className="pl-1"><PlanCards /></div></>
     case 'checklist':
